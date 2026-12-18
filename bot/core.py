@@ -1,20 +1,12 @@
-"""Ядро бота: long polling, персональные очереди, шаги заказа."""
+"""Ядро бота: long polling и персональные последовательные очереди."""
 
 import asyncio
 import logging
+from typing import Any
 
-from .catalog import (
-    DRINK_MENU_TEXT,
-    DRINKS,
-    PIZZA_MENU_TEXT,
-    PIZZAS,
-    SIZE_MENU_TEXT,
-    SIZES,
-    UNKNOWN_BUTTON_TEXT,
-    UNKNOWN_TEXT_HINT,
-    keyboard,
-    summary_text,
-)
+from .api import TelegramAPI
+from .dispatcher import Dispatcher
+from .handlers import build_handlers
 
 log = logging.getLogger("pizza-bot")
 
@@ -22,19 +14,15 @@ POLL_TIMEOUT = 30  # long polling, допустимый диапазон 5..60
 POLL_LIMIT = 100  # допустимый диапазон 1..100
 
 
-def next_offset(updates, offset):
-    """Новый offset: update_id + 1 последнего принятого update; пустая пачка не меняет его."""
+def next_offset(updates: list[dict[str, Any]], offset: int) -> int:
+    """Возвращает offset после последнего update во всей полученной пачке."""
     for update in updates:
         offset = max(offset, update["update_id"] + 1)
     return offset
 
 
-def identity(update):
-    """(user_id, chat_id, message_id) из текущего update.
-
-    Пользователь заказа — from.id из сообщения или из callback;
-    чат и сообщение — тоже из текущего update.
-    """
+def identity(update: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
+    """Извлекает Telegram user_id, chat_id и message_id из update."""
     message = update.get("message")
     if message is not None and message.get("from") is not None:
         return (
@@ -42,6 +30,7 @@ def identity(update):
             message["chat"]["id"],
             message.get("message_id"),
         )
+
     callback = update.get("callback_query")
     if callback is not None:
         pressed = callback.get("message") or {}
@@ -50,24 +39,29 @@ def identity(update):
             pressed.get("chat", {}).get("id"),
             pressed.get("message_id"),
         )
+
     return None, None, None
 
 
 class PizzaBot:
-    """Опрос обновлений и пошаговый заказ пиццы.
+    """Принимает updates и запускает отдельную последовательную очередь на пользователя.
 
-    У каждого пользователя своя очередь: его шаги обрабатываются строго по очереди,
-    а разные пользователи обслуживаются параллельно.
+    Разные пользователи обслуживаются параллельно. Один пользователь ждёт завершения
+    всех запросов своего текущего шага до обработки следующего update.
     """
 
-    def __init__(self, api):
+    def __init__(self, api: TelegramAPI) -> None:
         self.api = api
-        self.orders = {}  # user_id -> {"pizza": код, "size": код, "drink": код}
-        self.queues = {}  # user_id -> asyncio.Queue обновлений
-        self.workers = {}  # user_id -> задача-обработчик очереди
+        self.orders: dict[int, dict[str, str]] = {}
+        self.queues: dict[int, asyncio.Queue[dict[str, Any]]] = {}
+        self.workers: dict[int, asyncio.Task[None]] = {}
 
-    async def run(self):
-        offset = 0  # первый offset равен 0
+        # Обработчики автоматически обнаруживаются в bot/handlers/.
+        self.dispatcher = Dispatcher(build_handlers(api, self.orders))
+
+    async def run(self) -> None:
+        """Long polling не ждёт завершения исходящих ответов обработчиков."""
+        offset = 0
         while True:
             try:
                 updates = await self.api.call(
@@ -82,101 +76,42 @@ class PizzaBot:
                 await asyncio.sleep(1)
                 continue
 
-            # Сдвигаем offset за всю пачку сразу, до ответов на исходящие вызовы.
             offset = next_offset(updates, offset)
-
-            # Второй getUpdates не отправляется, пока первый ждёт ответа:
-            # следующая итерация начинается сразу после возврата и не ждёт
-            # завершения sendMessage/deleteMessage/answerCallbackQuery.
             for update in updates:
                 self.dispatch(update)
 
-    def dispatch(self, update):
+    def dispatch(self, update: dict[str, Any]) -> None:
+        """Быстро помещает update в очередь соответствующего пользователя."""
         user_id, _, _ = identity(update)
         if user_id is None:
             return
+
         queue = self.queues.get(user_id)
         if queue is None:
             queue = asyncio.Queue()
             self.queues[user_id] = queue
             self.workers[user_id] = asyncio.create_task(self.worker(user_id, queue))
+
         queue.put_nowait(update)
 
-    async def worker(self, user_id, queue):
+    async def worker(
+        self,
+        user_id: int,
+        queue: asyncio.Queue[dict[str, Any]],
+    ) -> None:
+        """Последовательно обрабатывает события одного пользователя."""
         while True:
             update = await queue.get()
             try:
                 await self.handle_update(user_id, update)
             except Exception:
-                log.exception("Не удалось обработать update %s", update.get("update_id"))
+                log.exception(
+                    "Не удалось обработать update %s",
+                    update.get("update_id"),
+                )
             finally:
                 queue.task_done()
 
-    async def handle_update(self, user_id, update):
-        if update.get("message") is not None:
-            await self.handle_message(user_id, update["message"])
-        elif update.get("callback_query") is not None:
-            await self.handle_callback(user_id, update["callback_query"])
-
-    async def handle_message(self, user_id, message):
-        chat_id = message["chat"]["id"]
-        text = message.get("text", "")
-        if text == "/start":
-            # Сброс: начинаем новый заказ, прошлый выбор забывается.
-            self.orders[user_id] = {}
-            # Ровно один sendMessage с меню пицц; без deleteMessage и answerCallbackQuery.
-            await self.api.call(
-                "sendMessage",
-                chat_id=chat_id,
-                text=PIZZA_MENU_TEXT,
-                reply_markup=keyboard(PIZZAS),
-            )
-        else:
-            # Посторонний ввод: бот не падает, предлагаем команду.
-            await self.api.call("sendMessage", chat_id=chat_id, text=UNKNOWN_TEXT_HINT)
-
-    async def handle_callback(self, user_id, callback):
-        data = callback.get("data", "")
-        pressed = callback.get("message") or {}
-        chat_id = pressed.get("chat", {}).get("id")
-        order = dict(self.orders.get(user_id, {}))
-
-        if data in PIZZAS:
-            order["pizza"] = data
-            text, markup = SIZE_MENU_TEXT, keyboard(SIZES)
-        elif data in SIZES:
-            order["size"] = data
-            text, markup = DRINK_MENU_TEXT, keyboard(DRINKS)
-        elif data in DRINKS:
-            order["drink"] = data
-            text, markup = summary_text(order), None
-        else:
-            text, markup = UNKNOWN_BUTTON_TEXT, None
-
-        if data in PIZZAS or data in SIZES or data in DRINKS:
-            self.orders[user_id] = order
-
-        calls = [
-            # Три вызова одного нажатия уходят вместе: задачи создаются сразу,
-            # и ни один ответ не ожидается до отправки остальных.
-            asyncio.create_task(
-                self.api.call("answerCallbackQuery", callback_query_id=callback["id"])
-            ),
-        ]
-        if chat_id is not None and pressed.get("message_id") is not None:
-            calls.append(
-                asyncio.create_task(
-                    self.api.call(
-                        "deleteMessage", chat_id=chat_id, message_id=pressed["message_id"]
-                    )
-                )
-            )
-        if chat_id is not None:
-            params = {"chat_id": chat_id, "text": text}
-            if markup is not None:
-                params["reply_markup"] = markup
-            calls.append(asyncio.create_task(self.api.call("sendMessage", **params)))
-
-        # Ожидаем только здесь, внутри персональной очереди: пока по этому нажатию
-        # не пришли ответы, следующее обновление этого же пользователя не трогаем.
-        await asyncio.gather(*calls, return_exceptions=True)
+    async def handle_update(self, user_id: int, update: dict[str, Any]) -> None:
+        """Передаёт update диспетчеру; метод оставлен для unit-тестов."""
+        await self.dispatcher.dispatch(user_id, update)
